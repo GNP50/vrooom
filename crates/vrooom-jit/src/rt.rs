@@ -4394,9 +4394,7 @@ mod tests {
                 assert_ne!(base, libc::MAP_FAILED, "mmap failed");
                 let guard = unsafe { (base as *mut u8).add(pages * page) };
                 assert_eq!(
-                    unsafe {
-                        libc::mprotect(guard as *mut libc::c_void, page, libc::PROT_NONE)
-                    },
+                    unsafe { libc::mprotect(guard as *mut libc::c_void, page, libc::PROT_NONE) },
                     0,
                     "mprotect failed"
                 );
@@ -4433,5 +4431,4 @@ mod tests {
             }
         }
     }
-
 }
