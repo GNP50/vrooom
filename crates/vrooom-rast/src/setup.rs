@@ -690,6 +690,14 @@ pub fn precheck_triangle_pretransformed(
     })
 }
 
+/// Origin of the 8×8 tile containing pixel coordinate `v` (`|v| <= 2^23`), without the libm
+/// `floor` call that baseline x86-64 builds would make.
+#[inline(always)]
+pub(crate) fn tile_origin_px(v: f32) -> i32 {
+    let t = v as i32;
+    (t - i32::from(v < t as f32)) & !7
+}
+
 /// Ultra-fast triangle pre-check reading pre-transformed vertices from `PretransformedWave`.
 /// Caller MUST have already verified `(pw.oc[l0] | pw.oc[l1] | pw.oc[l2]) == 0`.
 /// Rejects degenerate, backfaced, and out-of-clip-rect triangles using pure integer arithmetic
@@ -1303,8 +1311,8 @@ impl TriangleSetup {
     pub fn eval_depth_unclamped(&self, px: f32, py: f32) -> f32 {
         if (-8_388_608.0..=8_388_608.0).contains(&px) && (-8_388_608.0..=8_388_608.0).contains(&py)
         {
-            let tile_px_x = (px.floor() as i32) & !7;
-            let tile_px_y = (py.floor() as i32) & !7;
+            let tile_px_x = tile_origin_px(px);
+            let tile_px_y = tile_origin_px(py);
             let (z_org, dz_dx, dz_dy) = self.tile_z_plane(tile_px_x, tile_px_y);
             let cx = px - tile_px_x as f32;
             let cy = py - tile_px_y as f32;
@@ -1324,6 +1332,33 @@ impl TriangleSetup {
             .clamp(self.z_clamp_min, self.z_clamp_max)
     }
 
+    /// [`Self::eval_depth_at`] at the box corners `[(x0, y0), (x1, y0), (x0, y1), (x1, y1)]`.
+    /// A box inside one 8×8 tile (every small triangle) derives the tile depth plane once.
+    #[inline]
+    fn eval_depth_corners(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
+        let in_range = [x0, y0, x1, y1]
+            .iter()
+            .all(|v| (-8_388_608.0..=8_388_608.0).contains(v));
+        if in_range {
+            let (tile_px_x, tile_px_y) = (tile_origin_px(x0), tile_origin_px(y0));
+            if tile_px_x == tile_origin_px(x1) && tile_px_y == tile_origin_px(y1) {
+                let (z_org, dz_dx, dz_dy) = self.tile_z_plane(tile_px_x, tile_px_y);
+                let (cx0, cx1) = (x0 - tile_px_x as f32, x1 - tile_px_x as f32);
+                let (cy0, cy1) = (y0 - tile_px_y as f32, y1 - tile_px_y as f32);
+                return [(cx0, cy0), (cx1, cy0), (cx0, cy1), (cx1, cy1)].map(|(cx, cy)| {
+                    Self::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy)
+                        .clamp(self.z_clamp_min, self.z_clamp_max)
+                });
+            }
+        }
+        [
+            self.eval_depth_at(x0, y0),
+            self.eval_depth_at(x1, y0),
+            self.eval_depth_at(x0, y1),
+            self.eval_depth_at(x1, y1),
+        ]
+    }
+
     /// Conservative `(z_min, z_max)` depth range of this linear triangle plane across pixel centers
     /// of `[min_x, max_x) × [min_y, max_y)` with ULP + format quantization margin (`depth_res_r`)
     /// for Hi-Z safety across D32F, D24, and D16 depth buffers.
@@ -1340,10 +1375,7 @@ impl TriangleSetup {
         let y0 = min_y as f32 + 0.5;
         let x1 = (max_x - 1).max(min_x) as f32 + 0.5;
         let y1 = (max_y - 1).max(min_y) as f32 + 0.5;
-        let z00 = self.eval_depth_at(x0, y0);
-        let z10 = self.eval_depth_at(x1, y0);
-        let z01 = self.eval_depth_at(x0, y1);
-        let z11 = self.eval_depth_at(x1, y1);
+        let [z00, z10, z01, z11] = self.eval_depth_corners(x0, y0, x1, y1);
         if !z00.is_finite() || !z10.is_finite() || !z01.is_finite() || !z11.is_finite() {
             return (f32::NEG_INFINITY, f32::INFINITY);
         }
@@ -1370,10 +1402,7 @@ impl TriangleSetup {
         let y0 = min_y as f32;
         let x1 = max_x.max(min_x) as f32;
         let y1 = max_y.max(min_y) as f32;
-        let z00 = self.eval_depth_at(x0, y0);
-        let z10 = self.eval_depth_at(x1, y0);
-        let z01 = self.eval_depth_at(x0, y1);
-        let z11 = self.eval_depth_at(x1, y1);
+        let [z00, z10, z01, z11] = self.eval_depth_corners(x0, y0, x1, y1);
         if !z00.is_finite() || !z10.is_finite() || !z01.is_finite() || !z11.is_finite() {
             return (f32::NEG_INFINITY, f32::INFINITY);
         }

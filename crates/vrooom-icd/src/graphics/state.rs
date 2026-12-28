@@ -1636,6 +1636,8 @@ pub(super) struct GeomWorkerScratch {
     // Per-worker 2048-entry direct-mapped PostTransformCache for indexed TRIANGLE_LIST shards
     pub(super) vc_pos: Box<[[f32; 4]; GEOM_CACHE_CAP]>,
     pub(super) vc_outcode: Box<[u8; GEOM_CACHE_CAP]>,
+    /// Screen-space `(fx, fy, z, 1/w)`, valid only where `vc_outcode` is 0.
+    pub(super) vc_screen: Box<[(Fixed24_8, Fixed24_8, f32, f32); GEOM_CACHE_CAP]>,
     pub(super) vc_varyings: Box<[[f32; MAX_VARYING_SCALARS]; GEOM_CACHE_CAP]>,
     pub(super) vc_tag_vidx: Box<[i64; GEOM_CACHE_CAP]>,
     pub(super) vc_tag_gen: Box<[u32; GEOM_CACHE_CAP]>,
@@ -1661,6 +1663,10 @@ impl GeomWorkerScratch {
                 .try_into()
                 .unwrap(),
             vc_outcode: vec![0u8; GEOM_CACHE_CAP]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            vc_screen: vec![(Fixed24_8(0), Fixed24_8(0), 0.0, 0.0); GEOM_CACHE_CAP]
                 .into_boxed_slice()
                 .try_into()
                 .unwrap(),

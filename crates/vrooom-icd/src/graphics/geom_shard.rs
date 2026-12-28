@@ -1253,6 +1253,14 @@ impl GraphicsArena {
                             params.first_instance.wrapping_add(params.inst_offset),
                             &mut stat_verts,
                         );
+                        pretransform_wave_soa(
+                            &scratch.out_pos.0,
+                            miss_count,
+                            &params.viewport,
+                            depth_clamp,
+                            neg1_to_1,
+                            &mut scratch.pre_wave,
+                        );
                         for l in 0..miss_count {
                             let s = miss_slots[l] as usize;
                             let p = [
@@ -1262,7 +1270,9 @@ impl GraphicsArena {
                                 scratch.out_pos.0[192 + l],
                             ];
                             scratch.vc_pos[s] = p;
-                            scratch.vc_outcode[s] = clip_outcode_opts(p, depth_clamp, neg1_to_1);
+                            let pw = &scratch.pre_wave;
+                            scratch.vc_outcode[s] = pw.oc[l];
+                            scratch.vc_screen[s] = (pw.fx[l], pw.fy[l], pw.z[l], pw.q[l]);
                             let dst_v = &mut scratch.vc_varyings[s];
                             for c in 0..active_varyings {
                                 dst_v[c] = scratch.out_attrs.0[c * 64 + l];
@@ -1284,15 +1294,23 @@ impl GraphicsArena {
                             stat_clip_out += 1;
                             continue;
                         }
-                        let p0 = scratch.vc_pos[s0];
-                        let p1 = scratch.vc_pos[s1];
-                        let p2 = scratch.vc_pos[s2];
                         if (oc0 | oc1 | oc2) == 0 {
-                            let Some(pre) = precheck_triangle(
-                                p0,
-                                p1,
-                                p2,
-                                &params.viewport,
+                            let (fx0, fy0, z0, q0) = scratch.vc_screen[s0];
+                            let (fx1, fy1, z1, q1) = scratch.vc_screen[s1];
+                            let (fx2, fy2, z2, q2) = scratch.vc_screen[s2];
+                            let Some(pre) = precheck_triangle_pretransformed(
+                                fx0,
+                                fy0,
+                                z0,
+                                q0,
+                                fx1,
+                                fy1,
+                                z1,
+                                q1,
+                                fx2,
+                                fy2,
+                                z2,
+                                q2,
                                 params.clip_rect,
                                 params.cull_mode,
                                 params.front_face,
@@ -1323,15 +1341,15 @@ impl GraphicsArena {
                             stat_surv += 1;
                         } else {
                             let mut c0 = ClipVertex {
-                                pos: p0,
+                                pos: scratch.vc_pos[s0],
                                 ..ClipVertex::default()
                             };
                             let mut c1 = ClipVertex {
-                                pos: p1,
+                                pos: scratch.vc_pos[s1],
                                 ..ClipVertex::default()
                             };
                             let mut c2 = ClipVertex {
-                                pos: p2,
+                                pos: scratch.vc_pos[s2],
                                 ..ClipVertex::default()
                             };
                             c0.varyings[..active_varyings]
