@@ -377,6 +377,39 @@ impl<T> Drop for DynamicBoundedRing<T> {
     }
 }
 
+/// Hint the CPU to load the cache line at `ptr` for reading. Never faults, whatever `ptr` is;
+/// a no-op on targets other than x86-64 and AArch64.
+#[inline(always)]
+pub fn prefetch_read(ptr: *const u8) {
+    // SAFETY: prefetch instructions are hints: they do not fault and have no architectural effect.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
+}
+
+/// Like [`prefetch_read`], for a cache line that is about to be written.
+#[inline(always)]
+pub fn prefetch_write(ptr: *const u8) {
+    // SAFETY: see `prefetch_read`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(ptr.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pstl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
+}
+
 /// Magazine block size for per-worker 2-level index pools (64 indices per central transfer).
 pub const MAG_BATCH: usize = 64;
 /// Maximum distinct thread-exclusive worker magazine slots per device pool.
@@ -512,6 +545,19 @@ impl<const CAP: usize> MagazineIndexPool<CAP> {
             return Some(mag.alloc_buf[n - 1]);
         }
         None
+    }
+
+    /// The slot that `alloc_local(worker_id)` will hand out after `ahead` more allocations, when
+    /// it is already in the worker's alloc magazine. Only a prefetch hint.
+    #[inline(always)]
+    pub fn peek_local(&self, worker_id: usize, ahead: usize) -> Option<u32> {
+        if worker_id >= MAX_MAG_WORKERS {
+            return None;
+        }
+        // SAFETY: magazine `worker_id` is exclusive to the calling worker, as in `alloc_local`.
+        let mag = unsafe { &*self.workers[worker_id].get() };
+        let pos = mag.alloc_len.checked_sub(ahead + 1)?;
+        mag.alloc_buf.get(pos).copied()
     }
 
     /// Free one slot into thread-exclusive worker magazine `worker_id` (0 atomics until 64
@@ -2115,6 +2161,26 @@ mod tests {
         // Even a worker preferring TileRaster must pop BackendShader first under pressure!
         let next = sched.pop_next(PipelineStage::TileRaster).unwrap();
         assert_eq!(next.stage, PipelineStage::BackendShader);
+    }
+
+    #[test]
+    fn peek_local_predicts_later_allocations() {
+        let pool = MagazineIndexPool::<256>::new_boxed();
+        assert_eq!(pool.peek_local(0, 0), None); // Empty magazine: nothing known yet.
+        assert_eq!(pool.peek_local(MAX_MAG_WORKERS, 0), None);
+        let mut predicted = 0;
+        let mut pending = std::collections::VecDeque::from([None; 3]);
+        while let Some(idx) = {
+            pending.push_back(pool.peek_local(0, 3));
+            pool.alloc_local(0)
+        } {
+            if let Some(expected) = pending.pop_front().unwrap() {
+                assert_eq!(expected, idx);
+                predicted += 1;
+            }
+        }
+        // All but the first three of every 64-entry batch, minus the batch refilled on demand.
+        assert!(predicted >= 256 - 4 * 4, "only {predicted} predicted");
     }
 
     #[test]
