@@ -82,8 +82,8 @@ use vrooom_rast::{
 };
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_st_xy, morton_tile_idx, BinTriRef, CachePadded,
-    MagazineIndexPool, SuperTileScheduler, SuperTileSize, BIN_BLOCK_TRIS, CP_WORKER_ID,
-    MAX_SUPER_TILES, NONE_IDX, ST_L1_WORDS, TILE_GRID_DIM,
+    MagazineIndexPool, SuperTileScheduler, SuperTileSize, ZeroedArray, BIN_BLOCK_TRIS,
+    CP_WORKER_ID, MAX_SUPER_TILES, NONE_IDX, ST_L1_WORDS, TILE_GRID_DIM,
 };
 use vrooom_vk::formats::format_info;
 use vrooom_vk::{sys, GenHandle};

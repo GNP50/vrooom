@@ -21,7 +21,7 @@ pub use tile_sched::{
     box_zeroed_array, morton_st_idx, morton_st_xy, morton_tile_idx, morton_tile_xy, super_tile_id,
     try_box_zeroed_array, BinBlock, BinBlockPool, BinTriRef, SuperTileBitmaskTree,
     SuperTileScheduler, SuperTileSize, TileBitmaskTree, TileRunScheduler, TileSchedulerConfig,
-    WaveKind, WaveState, WaveStatePool, BIN_BLOCK_TRIS, MAX_FB_DIM, MAX_SUPER_TILES,
+    WaveKind, WaveState, WaveStatePool, ZeroedArray, BIN_BLOCK_TRIS, MAX_FB_DIM, MAX_SUPER_TILES,
     MAX_SUPER_TILE_GRID_DIM, MAX_TILES, NONE_IDX, ST_L0_WORDS, ST_L1_WORDS, SUPER_TILE_GRID_DIM,
     SUPER_TILE_PX, TILE_GRID_DIM, TILE_PX,
 };

@@ -369,8 +369,8 @@ pub(super) struct CpState {
     /// Per-64×64-super-tile currently staging `BinBlock` index (`NONE_IDX` if closed).
     pub(super) cp_open_blocks: Box<[u32; MAX_SUPER_TILES]>,
     /// Compact dirty list of super-tile indices with an open staging block (deduped via `cp_dirty_bits`).
-    pub(super) cp_dirty_sts: Box<[u16; MAX_SUPER_TILES]>,
-    pub(super) cp_dirty_bits: Box<[u64; MAX_SUPER_TILES / 64]>,
+    pub(super) cp_dirty_sts: ZeroedArray<u16, MAX_SUPER_TILES>,
+    pub(super) cp_dirty_bits: ZeroedArray<u64, { MAX_SUPER_TILES / 64 }>,
     pub(super) cp_dirty_count: usize,
     pub(super) cp_published_since_wake: u32,
     pub(super) cp_staged_tris: u32,
