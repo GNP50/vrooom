@@ -1789,7 +1789,7 @@ pub struct ParallelTransferBatch {
     pub task: UnsafeCell<TransferTask>,
     pub band_rows: UnsafeCell<i32>,
     pub num_bands: UnsafeCell<u32>,
-    pub flush_st_indices: Box<[UnsafeCell<u16>; MAX_SUPER_TILES]>,
+    pub flush_st_indices: ZeroedArray<UnsafeCell<u16>, MAX_SUPER_TILES>,
     pub flush_count: UnsafeCell<u32>,
     pub flush_chunk_size: UnsafeCell<u32>,
     pub active_gen: CachePadded<AtomicU32>,

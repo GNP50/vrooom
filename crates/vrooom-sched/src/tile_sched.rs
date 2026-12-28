@@ -40,34 +40,98 @@ pub const ST_L1_WORDS: usize = ST_L0_WORDS / 64; // 16 (fits in single u64 l2 ro
 /// 63 triangle refs × 8 B + 8 B header = 512 B exact (`4 × 128 B` cache lines, zero tail padding).
 pub const BIN_BLOCK_TRIS: usize = 63;
 
-/// Fallibly allocate a zero-initialized boxed array via `alloc_zeroed` so untouched pages stay OS
-/// demand-zeroed instead of eagerly faulting physical RAM at `vkCreateDevice`.
+/// Owned, heap-allocated `[T; N]` that starts out zeroed, with untouched pages left to the OS.
+///
+/// `Box<[T; N]>` cannot provide this for cache-line-aligned `T`: when a layout asks for more than
+/// the `malloc` alignment, the system allocator's `alloc_zeroed` is `posix_memalign` + `memset`, which
+/// faults in every page. This type requests only word alignment (served by `calloc`, so by untouched
+/// `mmap` pages at these sizes) plus enough padding to align the array itself.
+pub struct ZeroedArray<T, const N: usize> {
+    array: core::ptr::NonNull<[T; N]>,
+    /// Start of the allocation described by `Self::LAYOUT` (dangling when `[T; N]` is zero-sized).
+    base: core::ptr::NonNull<u8>,
+}
+
+// SAFETY: `ZeroedArray` uniquely owns its `[T; N]`, exactly like `Box<[T; N]>`.
+unsafe impl<T: Send, const N: usize> Send for ZeroedArray<T, N> {}
+unsafe impl<T: Sync, const N: usize> Sync for ZeroedArray<T, N> {}
+
+impl<T, const N: usize> ZeroedArray<T, N> {
+    /// At most `malloc`'s guaranteed alignment on every supported target.
+    const BASE_ALIGN: usize = core::mem::align_of::<usize>();
+
+    const LAYOUT: std::alloc::Layout = {
+        let padding = core::mem::align_of::<T>().saturating_sub(Self::BASE_ALIGN);
+        match core::mem::size_of::<[T; N]>().checked_add(padding) {
+            Some(size) => match std::alloc::Layout::from_size_align(size, Self::BASE_ALIGN) {
+                Ok(layout) => layout,
+                Err(_) => panic!("ZeroedArray too large"),
+            },
+            None => panic!("ZeroedArray too large"),
+        }
+    };
+}
+
+impl<T, const N: usize> core::ops::Deref for ZeroedArray<T, N> {
+    type Target = [T; N];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T; N] {
+        // SAFETY: `array` is aligned, initialized and owned by `self`.
+        unsafe { self.array.as_ref() }
+    }
+}
+
+impl<T, const N: usize> core::ops::DerefMut for ZeroedArray<T, N> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T; N] {
+        // SAFETY: as for `deref`, and `&mut self` makes the borrow unique.
+        unsafe { self.array.as_mut() }
+    }
+}
+
+impl<T, const N: usize> Drop for ZeroedArray<T, N> {
+    fn drop(&mut self) {
+        // SAFETY: `array` is still initialized, and `base` came from `alloc_zeroed(Self::LAYOUT)`
+        // unless the array is zero-sized, in which case nothing was allocated.
+        unsafe {
+            core::ptr::drop_in_place(self.array.as_ptr());
+            if core::mem::size_of::<[T; N]>() != 0 {
+                std::alloc::dealloc(self.base.as_ptr(), Self::LAYOUT);
+            }
+        }
+    }
+}
+
+/// Fallibly allocate a zero-initialized array whose untouched pages stay OS demand-zeroed instead
+/// of eagerly faulting physical RAM at `vkCreateDevice` (see [`ZeroedArray`]).
 /// Returns `None` on allocation failure so callers can surface `VK_ERROR_OUT_OF_HOST_MEMORY`.
 ///
 /// # Safety
 /// All-zero bytes must be a valid bit pattern for `T`.
-pub unsafe fn try_box_zeroed_array<T, const N: usize>() -> Option<Box<[T; N]>> {
-    let layout = std::alloc::Layout::new::<[T; N]>();
-    if layout.size() == 0 {
-        return Some(Box::from_raw(
-            core::ptr::NonNull::<[T; N]>::dangling().as_ptr(),
-        ));
+pub unsafe fn try_box_zeroed_array<T, const N: usize>() -> Option<ZeroedArray<T, N>> {
+    if core::mem::size_of::<[T; N]>() == 0 {
+        return Some(ZeroedArray {
+            array: core::ptr::NonNull::dangling(),
+            base: core::ptr::NonNull::dangling(),
+        });
     }
-    let ptr = std::alloc::alloc_zeroed(layout) as *mut [T; N];
-    if ptr.is_null() {
-        return None;
-    }
-    Some(Box::from_raw(ptr))
+    let base = core::ptr::NonNull::new(std::alloc::alloc_zeroed(ZeroedArray::<T, N>::LAYOUT))?;
+    // `LAYOUT` reserves `align_of::<T>() - BASE_ALIGN` spare bytes, the most this can skip.
+    let skip = base.as_ptr().addr().wrapping_neg() & (core::mem::align_of::<T>() - 1);
+    Some(ZeroedArray {
+        array: base.add(skip).cast(),
+        base,
+    })
 }
 
-/// Allocate a zero-initialized boxed array via `alloc_zeroed` so untouched pages stay OS
-/// demand-zeroed instead of eagerly faulting physical RAM at `vkCreateDevice`.
+/// Infallible [`try_box_zeroed_array`]: aborts through `handle_alloc_error` when out of memory.
 ///
 /// # Safety
 /// All-zero bytes must be a valid bit pattern for `T`.
-pub unsafe fn box_zeroed_array<T, const N: usize>() -> Box<[T; N]> {
-    let layout = std::alloc::Layout::new::<[T; N]>();
-    try_box_zeroed_array::<T, N>().unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+pub unsafe fn box_zeroed_array<T, const N: usize>() -> ZeroedArray<T, N> {
+    try_box_zeroed_array::<T, N>()
+        .unwrap_or_else(|| std::alloc::handle_alloc_error(ZeroedArray::<T, N>::LAYOUT))
 }
 
 /// Tunable super-tile size for rasterizer sharding & refcount amortization.
@@ -267,9 +331,9 @@ fn pick_rotated_bit(mask: u64, hint: usize) -> usize {
 /// Invariant: If `l0[w]` has bit `b` set, `l1[w>>6]`, `l2[w>>12]`, and `l3` corresponding bits
 /// are guaranteed to be set (or currently being repaired via SeqCst Dekker re-check).
 pub struct TileBitmaskTree {
-    l0: Box<[AtomicU64; L0_WORDS]>,
-    l1: Box<[CachePadded<AtomicU64>; L1_WORDS]>,
-    l2: Box<[CachePadded<AtomicU64>; L2_WORDS]>,
+    l0: ZeroedArray<AtomicU64, L0_WORDS>,
+    l1: ZeroedArray<CachePadded<AtomicU64>, L1_WORDS>,
+    l2: ZeroedArray<CachePadded<AtomicU64>, L2_WORDS>,
     l3: CachePadded<AtomicU64>,
 }
 
@@ -818,7 +882,7 @@ impl Default for BinBlock {
 
 /// Pool of `BinBlock`s recycled through per-worker 64-entry alloc/free magazines.
 pub struct BinBlockPool<const CAP: usize> {
-    slots: Box<[UnsafeCell<BinBlock>; CAP]>,
+    slots: ZeroedArray<UnsafeCell<BinBlock>, CAP>,
     free: MagazineIndexPool<CAP>,
 }
 
@@ -882,8 +946,8 @@ impl<const CAP: usize> BinBlockPool<CAP> {
 
 /// Lock-free 3-level bitmask tree covering all 16,384 super-tiles (`8K×8K`, ~16 KiB, zero false sharing).
 pub struct SuperTileBitmaskTree {
-    l0: Box<[CachePadded<AtomicU64>; ST_L0_WORDS]>,
-    l1: Box<[CachePadded<AtomicU64>; ST_L1_WORDS]>,
+    l0: ZeroedArray<CachePadded<AtomicU64>, ST_L0_WORDS>,
+    l1: ZeroedArray<CachePadded<AtomicU64>, ST_L1_WORDS>,
     l2: CachePadded<AtomicU64>,
 }
 
@@ -1006,7 +1070,7 @@ struct SuperTileQueueHeader {
 pub struct SuperTileScheduler<const BLOCK_CAP: usize> {
     pub blocks: BinBlockPool<BLOCK_CAP>,
     pub block_quantum: u32,
-    bins: Box<[SuperTileQueueHeader; MAX_SUPER_TILES]>,
+    bins: ZeroedArray<SuperTileQueueHeader, MAX_SUPER_TILES>,
     ready_tree: SuperTileBitmaskTree,
 }
 
@@ -1232,6 +1296,43 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn zeroed_array_is_aligned_zeroed_and_dropped() {
+        // Odd sizes too, so that the allocator returns differently aligned blocks.
+        fn check<T, const N: usize>() {
+            let arrays: Vec<ZeroedArray<T, N>> =
+                (0..8).map(|_| unsafe { box_zeroed_array() }).collect();
+            for a in &arrays {
+                assert_eq!(a.as_ptr().addr() % core::mem::align_of::<T>(), 0);
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        a.as_ptr().cast::<u8>(),
+                        core::mem::size_of_val(&**a),
+                    )
+                };
+                assert!(bytes.iter().all(|&b| b == 0));
+            }
+        }
+        check::<u8, 3>();
+        check::<u16, 4097>();
+        check::<CachePadded<AtomicU64>, 1>();
+        check::<CachePadded<AtomicU64>, 1023>();
+        check::<BinBlock, 5>();
+        check::<CachePadded<AtomicU64>, MAX_SUPER_TILES>();
+        check::<u64, 0>();
+
+        // Elements stay writable up to the last one and are dropped with the array.
+        let shared = Arc::new(());
+        let mut a = unsafe { box_zeroed_array::<CachePadded<Option<Arc<()>>>, 33>() };
+        for slot in a.iter_mut() {
+            assert!(slot.0.is_none());
+            slot.0 = Some(Arc::clone(&shared));
+        }
+        assert_eq!(Arc::strong_count(&shared), 34);
+        drop(a);
+        assert_eq!(Arc::strong_count(&shared), 1);
+    }
 
     #[test]
     fn morton_roundtrip_and_supertile_hierarchy() {

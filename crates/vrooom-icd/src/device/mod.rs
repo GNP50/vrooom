@@ -107,8 +107,8 @@ use vrooom_rast::{
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_tile_idx, BinTriRef, BoundedRing, CachePadded,
     ConcurrentSlab, ConcurrentSlabGuard, DeviceScheduler, PipelineStage, SchedulerConfig, SlotPool,
-    StageJob, SuperTileSize, TileWorkerHooks, WaveWidth, WorkerPool, BIN_BLOCK_TRIS, CP_WORKER_ID,
-    MAX_SUPER_TILES, NONE_IDX, QUEUE_CAP,
+    StageJob, SuperTileSize, TileWorkerHooks, WaveWidth, WorkerPool, ZeroedArray, BIN_BLOCK_TRIS,
+    CP_WORKER_ID, MAX_SUPER_TILES, NONE_IDX, QUEUE_CAP,
 };
 use vrooom_spirv::GeomOutputTopology;
 use vrooom_vk::cmd_opcodes::CmdOpcode;
