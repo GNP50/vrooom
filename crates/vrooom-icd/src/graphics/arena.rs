@@ -135,6 +135,9 @@ pub struct GraphicsArena {
 unsafe impl Send for GraphicsArena {}
 unsafe impl Sync for GraphicsArena {}
 
+/// How many triangles ahead `run_one_supertile` prefetches within a `BinBlock`.
+const TRI_PREFETCH_DISTANCE: usize = 3;
+
 impl GraphicsArena {
     pub fn try_new() -> Option<Arc<Self>> {
         let st_size = SuperTileSize::from_env();
@@ -600,7 +603,14 @@ impl GraphicsArena {
                     let len = (blk.len as usize).min(blk.entries.len());
                     &blk.entries[..len]
                 };
-                for entry in entries {
+                for (i, entry) in entries.iter().enumerate() {
+                    // Triangles are written by whichever worker ran their geometry shard, so
+                    // their slots are usually cold here.
+                    if let Some(next) = entries.get(i + TRI_PREFETCH_DISTANCE) {
+                        if next.tri_idx != IN_BAND_CLEAR_TRI_IDX {
+                            self.tri_pool.prefetch(next.tri_idx);
+                        }
+                    }
                     if entry.tri_idx == IN_BAND_CLEAR_TRI_IDX {
                         self.exec_in_band_clear_in_supertile(
                             cache,

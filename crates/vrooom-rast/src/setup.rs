@@ -140,7 +140,9 @@ pub fn compute_depth_bias_offset(
 /// Read-only triangle setup & pre-differenced attribute block (`P0, P10, P20`)
 /// read directly by Cranelift-JIT pull-model Fragment Shaders.
 ///
-/// Field layout is part of the Cranelift FS ABI (`offset_of!`).
+/// Field layout is part of the Cranelift FS ABI (`offset_of!`). Everything a super-tile reads
+/// for every triangle sits in the first four cache lines ([`TriangleSetup::HOT_BYTES`]); the
+/// large `varyings` array comes last so its unused tail never splits them.
 #[repr(C, align(64))]
 pub struct TriangleSetup {
     // Vertex 0 screen-space anchor (avoids catastrophic cancellation at high coords)
@@ -158,11 +160,8 @@ pub struct TriangleSetup {
     pub db1_dy: f32,
     pub db2_dx: f32,
     pub db2_dy: f32,
-    /// Pre-differenced varyings `[P0 = a0, P10 = a1 - a0, P20 = a2 - a0]` per scalar component.
-    /// Flat interpolation reads `[c][0]` (`P0`, provoking vertex 0).
-    pub varyings: [[f32; 3]; MAX_VARYING_SCALARS],
-    pub edges: [EdgeEquation; 3],
     pub bbox: PixelRect,
+    pub edges: [EdgeEquation; 3],
     pub active_varying_count: u32,
     pub is_front_facing: u32,
     pub prim_id: u32,
@@ -176,7 +175,12 @@ pub struct TriangleSetup {
     pub z_clamp_max: f32,
     pub is_line: u32,
     pub refcount: AtomicU32,
+    /// Pre-differenced varyings `[P0 = a0, P10 = a1 - a0, P20 = a2 - a0]` per scalar component.
+    /// Flat interpolation reads `[c][0]` (`P0`, provoking vertex 0).
+    pub varyings: [[f32; 3]; MAX_VARYING_SCALARS],
 }
+
+const _: () = assert!(TriangleSetup::HOT_BYTES <= 256);
 
 impl Default for TriangleSetup {
     fn default() -> Self {
@@ -714,6 +718,10 @@ pub fn precheck_triangle_from_wave(
 }
 
 impl TriangleSetup {
+    /// Bytes from the start of the struct through `refcount` (all per-triangle fields except
+    /// `varyings`).
+    pub const HOT_BYTES: usize = core::mem::offset_of!(TriangleSetup, varyings);
+
     /// Copy all active fields from `src` into `self`, copying ONLY `varyings[..active_varying_count]`
     /// (typically ~160–280 B instead of the full ~1.8 KiB struct) and leaving `self.refcount` intact.
     #[inline]
@@ -1456,6 +1464,9 @@ pub struct TriangleSetupPool<const CAP: usize> {
 unsafe impl<const CAP: usize> Send for TriangleSetupPool<CAP> {}
 unsafe impl<const CAP: usize> Sync for TriangleSetupPool<CAP> {}
 
+/// How many allocations ahead `alloc_local` prefetches.
+const ALLOC_PREFETCH_DISTANCE: usize = 3;
+
 impl<const CAP: usize> TriangleSetupPool<CAP> {
     pub fn new_boxed() -> Self {
         Self {
@@ -1471,6 +1482,13 @@ impl<const CAP: usize> TriangleSetupPool<CAP> {
 
     #[inline]
     pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+        // Recycled slots were last touched by another worker: fetch the next ones early.
+        if let Some(next) = self.free.peek_local(worker_id, ALLOC_PREFETCH_DISTANCE) {
+            let base = self.slots[next as usize].get() as *const u8;
+            for line in 0..TriangleSetup::HOT_BYTES.div_ceil(64) + 1 {
+                vrooom_sched::prefetch_write(base.wrapping_add(line * 64));
+            }
+        }
         self.free.alloc_local(worker_id)
     }
 
@@ -1521,6 +1539,15 @@ impl<const CAP: usize> TriangleSetupPool<CAP> {
         let tri = unsafe { &*self.slots[idx as usize].get() };
         if tri.refcount.fetch_sub(count, Ordering::AcqRel) == count {
             self.free_local(worker_id, idx);
+        }
+    }
+
+    /// Hint the CPU to load slot `idx` (hot fields plus the first varyings) ahead of use.
+    #[inline(always)]
+    pub fn prefetch(&self, idx: u32) {
+        let base = self.slots[idx as usize].get() as *const u8;
+        for line in 0..TriangleSetup::HOT_BYTES.div_ceil(64) + 1 {
+            vrooom_sched::prefetch_read(base.wrapping_add(line * 64));
         }
     }
 
