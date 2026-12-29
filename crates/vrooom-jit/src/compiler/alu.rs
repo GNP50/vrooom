@@ -3376,6 +3376,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().band(x, y));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -3383,6 +3384,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().bor(x, y));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -3390,6 +3392,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().bxor(x, y));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -3397,6 +3400,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, x| s.fb.ins().bnot(x));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
