@@ -2665,6 +2665,8 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
     #[cfg(feature = "hardened")]
     let mut bvh_steps = 0u32;
 
+    let mut near_tlas: Option<u32> = None;
+
     loop {
         #[cfg(feature = "hardened")]
         {
@@ -2730,6 +2732,8 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
             let obj_dir = lane.cur_obj_dir;
             let obj_inv_dir = safe_inv_dir(obj_dir);
             let obj_wbw = prepare_wbw_ray(obj_dir);
+            // Near child that already passed its slab test and is visited next.
+            let mut near_blas: Option<u32> = None;
 
             loop {
                 #[cfg(feature = "hardened")]
@@ -2846,29 +2850,38 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                     }
                 }
 
-                // Pop next BLAS node.
-                if lane.blas_sp <= 0 {
-                    lane.state_flags &= !RQ_STATE_IN_BLAS;
-                    break;
-                }
-                lane.blas_sp -= 1;
-                let cur_b = lane.blas_stack[lane.blas_sp as usize];
-                #[cfg(feature = "hardened")]
-                if cur_b >= blas_hdr.node_count {
-                    continue;
-                }
-                let bn = core::ptr::read_unaligned(b_nodes.add(cur_b as usize));
-                if intersect_aabb(
-                    [bn.min_x, bn.min_y, bn.min_z],
-                    [bn.max_x, bn.max_y, bn.max_z],
-                    obj_orig,
-                    obj_inv_dir,
-                    t_min,
-                    lane.comm_t,
-                ) == f32::INFINITY
-                {
-                    continue;
-                }
+                // Visit the already tested near child, or pop and test the next BLAS node.
+                let bn = if let Some(near_b) = near_blas.take() {
+                    #[cfg(feature = "hardened")]
+                    if near_b >= blas_hdr.node_count {
+                        continue;
+                    }
+                    core::ptr::read_unaligned(b_nodes.add(near_b as usize))
+                } else {
+                    if lane.blas_sp <= 0 {
+                        lane.state_flags &= !RQ_STATE_IN_BLAS;
+                        break;
+                    }
+                    lane.blas_sp -= 1;
+                    let cur_b = lane.blas_stack[lane.blas_sp as usize];
+                    #[cfg(feature = "hardened")]
+                    if cur_b >= blas_hdr.node_count {
+                        continue;
+                    }
+                    let node = core::ptr::read_unaligned(b_nodes.add(cur_b as usize));
+                    if intersect_aabb(
+                        [node.min_x, node.min_y, node.min_z],
+                        [node.max_x, node.max_y, node.max_z],
+                        obj_orig,
+                        obj_inv_dir,
+                        t_min,
+                        lane.comm_t,
+                    ) == f32::INFINITY
+                    {
+                        continue;
+                    }
+                    node
+                };
                 if bn.count == 0 {
                     let l_idx = bn.left_or_first;
                     let r_idx = l_idx.wrapping_add(1);
@@ -2903,9 +2916,8 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                         lane.blas_stack[lane.blas_sp as usize] = far_i;
                         lane.blas_sp += 1;
                     }
-                    if near_d < f32::INFINITY && (lane.blas_sp as usize) < BVH_STACK_CAP {
-                        lane.blas_stack[lane.blas_sp as usize] = near_i;
-                        lane.blas_sp += 1;
+                    if near_d < f32::INFINITY {
+                        near_blas = Some(near_i);
                     }
                 } else {
                     lane.cur_blas_prim_cursor = bn.left_or_first.min(blas_hdr.prim_count);
@@ -2998,29 +3010,38 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
             continue;
         }
 
-        // 3. Pop next TLAS node.
-        if lane.tlas_sp <= 0 {
-            lane.state_flags |= RQ_STATE_DONE;
-            return false;
-        }
-        lane.tlas_sp -= 1;
-        let cur_t = lane.tlas_stack[lane.tlas_sp as usize];
-        #[cfg(feature = "hardened")]
-        if cur_t >= tlas_hdr.node_count {
-            continue;
-        }
-        let tn = core::ptr::read_unaligned(tlas_nodes.add(cur_t as usize));
-        if intersect_aabb(
-            [tn.min_x, tn.min_y, tn.min_z],
-            [tn.max_x, tn.max_y, tn.max_z],
-            orig,
-            inv_dir,
-            t_min,
-            lane.comm_t,
-        ) == f32::INFINITY
-        {
-            continue;
-        }
+        // 3. Visit the already tested near TLAS child, or pop and test the next TLAS node.
+        let tn = if let Some(near_t) = near_tlas.take() {
+            #[cfg(feature = "hardened")]
+            if near_t >= tlas_hdr.node_count {
+                continue;
+            }
+            core::ptr::read_unaligned(tlas_nodes.add(near_t as usize))
+        } else {
+            if lane.tlas_sp <= 0 {
+                lane.state_flags |= RQ_STATE_DONE;
+                return false;
+            }
+            lane.tlas_sp -= 1;
+            let cur_t = lane.tlas_stack[lane.tlas_sp as usize];
+            #[cfg(feature = "hardened")]
+            if cur_t >= tlas_hdr.node_count {
+                continue;
+            }
+            let node = core::ptr::read_unaligned(tlas_nodes.add(cur_t as usize));
+            if intersect_aabb(
+                [node.min_x, node.min_y, node.min_z],
+                [node.max_x, node.max_y, node.max_z],
+                orig,
+                inv_dir,
+                t_min,
+                lane.comm_t,
+            ) == f32::INFINITY
+            {
+                continue;
+            }
+            node
+        };
         if tn.count == 0 {
             let l_idx = tn.left_or_first;
             let r_idx = l_idx.wrapping_add(1);
@@ -3055,9 +3076,8 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                 lane.tlas_stack[lane.tlas_sp as usize] = far_i;
                 lane.tlas_sp += 1;
             }
-            if near_d < f32::INFINITY && (lane.tlas_sp as usize) < BVH_STACK_CAP {
-                lane.tlas_stack[lane.tlas_sp as usize] = near_i;
-                lane.tlas_sp += 1;
+            if near_d < f32::INFINITY {
+                near_tlas = Some(near_i);
             }
         } else {
             lane.cur_tlas_inst_cursor = tn.left_or_first.min(tlas_hdr.prim_count);
@@ -4237,6 +4257,95 @@ mod tests {
         }
         crate::runtime::unregister_as_range(tlas_buf.as_ptr() as u64);
         crate::runtime::unregister_as_range(blas_buf.as_ptr() as u64);
+    }
+
+    #[test]
+    fn closest_hit_through_stacked_layers_visits_the_nearest_child() {
+        // 8 non-opaque layers of 16x16 quads, deep enough for many internal BVH levels.
+        const N: usize = 16;
+        let mut verts: Vec<[f32; 3]> = Vec::new();
+        for layer in 0..8 {
+            let y = layer as f32;
+            for z in 0..N {
+                for x in 0..N {
+                    let (x0, z0) = (x as f32, z as f32);
+                    let (x1, z1) = (x0 + 1.0, z0 + 1.0);
+                    verts.extend_from_slice(&[[x0, y, z0], [x0, y, z1], [x1, y, z0]]);
+                    verts.extend_from_slice(&[[x1, y, z0], [x0, y, z1], [x1, y, z1]]);
+                }
+            }
+        }
+        let geom = BlasGeomInput::Triangles {
+            geometry_index: 0,
+            geometry_flags: 0,
+            vertex_format: 106,
+            vertex_data: verts.as_ptr() as u64,
+            vertex_stride: 12,
+            max_vertex: verts.len() as u32 - 1,
+            index_type: 1000165000,
+            index_data: 0,
+            transform_data: 0,
+            primitive_count: verts.len() as u32 / 3,
+            primitive_offset: 0,
+            first_vertex: 0,
+            transform_offset: 0,
+        };
+        let (blas_size, _, _) = calc_build_sizes(false, verts.len() as u64 / 3);
+        let mut blas = vec![0u8; blas_size as usize];
+        unsafe { build_blas(blas.as_mut_ptr(), blas_size, 0, &[geom]) };
+        let inst = VkAsInstanceRaw {
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            custom_index_and_mask: 0xFF00_0000,
+            sbt_offset_and_flags: 0,
+            acceleration_structure_reference: blas.as_ptr() as u64,
+        };
+        let (tlas_size, _, _) = calc_build_sizes(true, 1);
+        let mut tlas = vec![0u8; tlas_size as usize];
+        let instances = TlasGeomInput {
+            data: &inst as *const VkAsInstanceRaw as u64,
+            array_of_pointers: false,
+            primitive_count: 1,
+            primitive_offset: 0,
+        };
+        // `hardened` builds only follow registered acceleration structures.
+        crate::runtime::register_as_range(blas.as_ptr() as u64, blas_size);
+        crate::runtime::register_as_range(tlas.as_ptr() as u64, tlas_size);
+        unsafe { build_tlas(tlas.as_mut_ptr(), tlas_size, 0, &[instances]) };
+
+        for i in 0..N * N {
+            // From above and from below, so both child orders are taken.
+            for (oy, dy, t) in [(20.0f32, -1.0f32, 13.0f32), (-5.0, 1.0, 5.0)] {
+                let mut args = RayQueryInitArgs::default();
+                args.tlas[0] = tlas.as_ptr() as u64;
+                args.cull_mask[0] = 0xFF;
+                args.origin_x[0] = (i % N) as f32 + 0.25;
+                args.origin_y[0] = oy;
+                args.origin_z[0] = (i / N) as f32 + 0.25;
+                args.dir_y[0] = dy;
+                args.t_max[0] = 100.0;
+                // SAFETY: `RayQueryLane` is plain data; `init` fills the active lane.
+                let mut lanes: [RayQueryLane; 4] = unsafe { core::mem::zeroed() };
+                let rq = lanes.as_mut_ptr() as *mut u8;
+                unsafe {
+                    vrooom_ray_query_init_quad(rq, &args, 1);
+                    loop {
+                        let candidates = vrooom_ray_query_proceed_quad(rq, 1);
+                        if candidates == 0 {
+                            break;
+                        }
+                        vrooom_ray_query_confirm_quad(rq, candidates);
+                    }
+                }
+                assert_eq!(lanes[0].comm_type, COMMITTED_TRIANGLE, "ray {i} dy {dy}");
+                assert!((lanes[0].comm_t - t).abs() < 1e-4, "ray {i} dy {dy}");
+            }
+        }
+        crate::runtime::unregister_as_range(tlas.as_ptr() as u64);
+        crate::runtime::unregister_as_range(blas.as_ptr() as u64);
     }
 
     #[test]
