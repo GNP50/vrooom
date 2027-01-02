@@ -546,14 +546,25 @@ impl Aabb {
 
     #[inline]
     fn grow_point(&mut self, p: [f32; 3]) {
-        self.bmin = v3_min(self.bmin, p);
-        self.bmax = v3_max(self.bmax, p);
+        self.grow_aabb(p, p);
     }
 
     #[inline]
     fn grow_aabb(&mut self, bmin: [f32; 3], bmax: [f32; 3]) {
-        self.bmin = v3_min(self.bmin, bmin);
-        self.bmax = v3_max(self.bmax, bmax);
+        // The accumulator is never NaN, so this skips NaN inputs exactly like `f32::min`/`max`
+        // while compiling to a single min/max instruction per lane.
+        for a in 0..3 {
+            self.bmin[a] = if bmin[a] < self.bmin[a] {
+                bmin[a]
+            } else {
+                self.bmin[a]
+            };
+            self.bmax[a] = if bmax[a] > self.bmax[a] {
+                bmax[a]
+            } else {
+                self.bmax[a]
+            };
+        }
     }
 
     #[inline]
@@ -4263,6 +4274,33 @@ mod tests {
                 0,
                 "zero-prim AS with huge prims_offset must safely clear HAS_AABBS"
             );
+        }
+    }
+
+    #[test]
+    fn aabb_growth_matches_min_max_on_nan_and_infinite_bounds() {
+        let values = [
+            0.0f32,
+            -0.0,
+            1.5,
+            -3.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let mut grown = Aabb::empty();
+        let mut want_min = [f32::INFINITY; 3];
+        let mut want_max = [f32::NEG_INFINITY; 3];
+        for (i, &a) in values.iter().enumerate() {
+            for &b in &values[i..] {
+                let (lo, hi) = ([a, b, a], [b, a, b]);
+                grown.grow_aabb(lo, hi);
+                want_min = v3_min(want_min, lo);
+                want_max = v3_max(want_max, hi);
+                // `==` lets the sign of a zero bound differ.
+                assert_eq!(grown.bmin, want_min);
+                assert_eq!(grown.bmax, want_max);
+            }
         }
     }
 
