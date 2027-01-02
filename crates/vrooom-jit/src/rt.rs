@@ -625,22 +625,33 @@ fn build_bvh2(metas: &mut [BuildPrimMeta]) -> (Vec<BvhNode>, [f32; 3], [f32; 3])
         let mut best_pos = 0.0f32;
         let mut best_cost = f32::INFINITY;
 
+        let mut active = [false; 3];
+        let mut scale = [0.0f32; 3];
         for axis in 0..3usize {
-            let cmin = cbox.bmin[axis];
-            let cmax = cbox.bmax[axis];
-            let extent = cmax - cmin;
-            if extent <= 1e-7 || !extent.is_finite() {
+            let extent = cbox.bmax[axis] - cbox.bmin[axis];
+            active[axis] = extent > 1e-7 && extent.is_finite();
+            scale[axis] = (SAH_BINS as f32) / extent;
+        }
+        let mut all_bounds = [[Aabb::empty(); SAH_BINS]; 3];
+        let mut all_counts = [[0u32; SAH_BINS]; 3];
+        for m in slice.iter() {
+            for axis in 0..3usize {
+                if active[axis] {
+                    let b = (((m.centroid[axis] - cbox.bmin[axis]) * scale[axis]) as isize)
+                        .clamp(0, (SAH_BINS - 1) as isize) as usize;
+                    all_counts[axis][b] += 1;
+                    all_bounds[axis][b].grow_aabb(m.bmin, m.bmax);
+                }
+            }
+        }
+
+        for axis in 0..3usize {
+            if !active[axis] {
                 continue;
             }
-            let scale = (SAH_BINS as f32) / extent;
-            let mut bin_bounds = [Aabb::empty(); SAH_BINS];
-            let mut bin_counts = [0u32; SAH_BINS];
-            for m in slice.iter() {
-                let b = (((m.centroid[axis] - cmin) * scale) as isize)
-                    .clamp(0, (SAH_BINS - 1) as isize) as usize;
-                bin_counts[b] += 1;
-                bin_bounds[b].grow_aabb(m.bmin, m.bmax);
-            }
+            let cmin = cbox.bmin[axis];
+            let extent = cbox.bmax[axis] - cmin;
+            let (bin_bounds, bin_counts) = (&all_bounds[axis], &all_counts[axis]);
 
             let mut left_area = [0.0f32; SAH_BINS - 1];
             let mut left_count = [0u32; SAH_BINS - 1];
@@ -4367,6 +4378,43 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn bvh2_build_with_a_flat_axis_keeps_every_primitive_in_bounds() {
+        // A flat grid: the Y centroid extent is zero, so only two SAH axes are binned.
+        let mut metas: Vec<BuildPrimMeta> = (0..256u32)
+            .map(|i| {
+                let (x, z) = ((i % 16) as f32, (i / 16) as f32);
+                BuildPrimMeta {
+                    bmin: [x, -0.1, z],
+                    bmax: [x + 1.0, 0.1, z + 1.0],
+                    centroid: [x + 0.5, 0.0, z + 0.5],
+                    orig_idx: i,
+                }
+            })
+            .collect();
+        let (nodes, _, _) = build_bvh2(&mut metas);
+        let mut covered = [false; 256];
+        let mut stack = vec![0usize];
+        while let Some(index) = stack.pop() {
+            let node = &nodes[index];
+            if node.count == 0 {
+                stack.push(node.left_or_first as usize);
+                stack.push(node.left_or_first as usize + 1);
+                continue;
+            }
+            let first = node.left_or_first as usize;
+            for m in &metas[first..first + node.count as usize] {
+                assert!(!covered[m.orig_idx as usize]);
+                covered[m.orig_idx as usize] = true;
+                assert!(node.min_x <= m.bmin[0] && node.max_x >= m.bmax[0]);
+                assert!(node.min_y <= m.bmin[1] && node.max_y >= m.bmax[1]);
+                assert!(node.min_z <= m.bmin[2] && node.max_z >= m.bmax[2]);
+            }
+        }
+        assert!(covered.iter().all(|&c| c));
+    }
+
     #[test]
     fn aabb_stride_8_and_16_use_exact_span_and_do_not_skip_geometry() {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
