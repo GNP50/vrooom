@@ -2003,8 +2003,17 @@ fn intersect_aabb(
         if id.is_finite() {
             let t0 = (bmin[a] - orig[a]) * id;
             let t1 = (bmax[a] - orig[a]) * id;
-            tmin = tmin.max(t0.min(t1));
-            tmax = tmax.min(t0.max(t1));
+            // Ordered compares cover every non-NaN pair; `min`/`max` keep the NaN handling.
+            let (lo, hi) = if t0 < t1 {
+                (t0, t1)
+            } else if t1 <= t0 {
+                (t1, t0)
+            } else {
+                (t0.min(t1), t0.max(t1))
+            };
+            // `tmin` and `tmax` are never NaN here, so these skip a NaN `lo`/`hi` like `max`/`min`.
+            tmin = if lo > tmin { lo } else { tmin };
+            tmax = if hi < tmax { hi } else { tmax };
         } else if orig[a] < bmin[a] || orig[a] > bmax[a] {
             return f32::INFINITY;
         }
@@ -4146,6 +4155,69 @@ mod tests {
             (t_inf - 1.0).abs() < 1e-5,
             "expected +Inf t_max hit at t=1.0, got {t_inf}"
         );
+    }
+
+    #[test]
+    fn slab_test_matches_min_max_reference_on_adversarial_inputs() {
+        // Reference slab test written with `f32::min`/`max`, including their NaN handling.
+        fn reference(b: [[f32; 3]; 2], o: [f32; 3], inv: [f32; 3], t0: f32, t1: f32) -> f32 {
+            if !t0.is_finite() || t1.is_nan() || t0 > t1 {
+                return f32::INFINITY;
+            }
+            let (mut tmin, mut tmax) = (t0, t1);
+            for a in 0..3 {
+                if inv[a].is_finite() {
+                    let near = (b[0][a] - o[a]) * inv[a];
+                    let far = (b[1][a] - o[a]) * inv[a];
+                    tmin = tmin.max(near.min(far));
+                    tmax = tmax.min(near.max(far));
+                } else if o[a] < b[0][a] || o[a] > b[1][a] {
+                    return f32::INFINITY;
+                }
+            }
+            let pad = if tmax >= 0.0 {
+                tmax * 1.000_000_4_f32
+            } else {
+                tmax
+            };
+            if pad >= tmin {
+                tmin
+            } else {
+                f32::INFINITY
+            }
+        }
+
+        const V: [f32; 9] = [
+            0.0,
+            -0.0,
+            1.0,
+            -2.5,
+            1e30,
+            1e-45,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            V[(state % V.len() as u64) as usize]
+        };
+        for _ in 0..200_000 {
+            let mut v3 = || [next(), next(), next()];
+            let (bmin, bmax, orig, dir) = (v3(), v3(), v3(), v3());
+            let (t_min, t_max) = (next(), next());
+            let inv = safe_inv_dir(dir);
+            let got = intersect_aabb(bmin, bmax, orig, inv, t_min, t_max);
+            let want = reference([bmin, bmax], orig, inv, t_min, t_max);
+            // `==` lets the sign of a zero entry distance differ.
+            assert!(
+                got == want,
+                "{bmin:?} {bmax:?} {orig:?} {dir:?} {t_min} {t_max}"
+            );
+        }
     }
 
     #[test]
